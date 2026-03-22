@@ -1,0 +1,106 @@
+# YouTube Transcript Downloader via GitHub Actions
+# 
+# 使用方法：
+# 1. 在 GitHub 上 fork 这个 repo
+# 2. 在 Issues 里创建一个新 issue，标题包含视频 URL
+# 3. GitHub Actions 会自动下载字幕并在 issue 里回复
+#
+# 或者手动触发 workflow，输入视频 URL
+
+name: Download YouTube Transcript
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: 'YouTube Video URL'
+        required: true
+        type: string
+  
+  issues:
+    types: [opened]
+
+jobs:
+  download-transcript:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install yt-dlp
+        run: pip install yt-dlp
+      
+      - name: Extract Video URL
+        id: extract
+        run: |
+          if [ "${{ github.event_name }}" = "issues" ]; then
+            URL=$(echo "${{ github.event.issue.title }}" | grep -oP 'https?://[^\s]+')
+            echo "video_url=$URL" >> $GITHUB_OUTPUT
+          else
+            echo "video_url=${{ inputs.video_url }}" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Download Transcript
+        id: download
+        run: |
+          VIDEO_URL="${{ steps.extract.outputs.video_url }}"
+          VIDEO_ID=$(echo "$VIDEO_URL" | grep -oP '(?<=v=)[^&]+' | head -1)
+          
+          echo "Downloading transcript for: $VIDEO_URL"
+          
+          yt-dlp \
+            --write-auto-sub \
+            --sub-lang en \
+            --skip-download \
+            --sub-format srt \
+            --convert-subs srt \
+            -o "transcript" \
+            "$VIDEO_URL" || exit 1
+          
+          # 清理字幕文件
+          TRANSCRIPT_FILE=$(ls transcript*.srt | head -1)
+          
+          if [ -f "$TRANSCRIPT_FILE" ]; then
+            # 移除时间戳，只保留文本
+            grep -v '^[0-9]' "$TRANSCRIPT_FILE" | grep -v '^$' | grep -v '-->' > transcript_clean.txt
+            
+            echo "SUCCESS=true" >> $GITHUB_OUTPUT
+            echo "✅ Transcript downloaded successfully"
+          else
+            echo "SUCCESS=false" >> $GITHUB_OUTPUT
+            echo "❌ Transcript not available"
+            exit 1
+          fi
+      
+      - name: Upload Transcript as Artifact
+        if: steps.download.outputs.SUCCESS == 'true'
+        uses: actions/upload-artifact@v3
+        with:
+          name: transcript
+          path: |
+            transcript*.srt
+            transcript_clean.txt
+      
+      - name: Comment on Issue
+        if: github.event_name == 'issues' && steps.download.outputs.SUCCESS == 'true'
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const fs = require('fs');
+            const transcript = fs.readFileSync('transcript_clean.txt', 'utf8');
+            
+            // 截取前 3000 字符（GitHub comment 限制）
+            const preview = transcript.substring(0, 3000);
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## ✅ Transcript Downloaded\n\n### Preview (first 3000 chars):\n\n\`\`\`\n${preview}\n...\n\`\`\`\n\n**Full transcript available in [Artifacts](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})**`
+            });
